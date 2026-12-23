@@ -30,7 +30,8 @@ import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, TypedDict
+from typing import Any, TypedDict, NamedTuple
+import random  # NOMERGE
 import sys
 
 import aioboto3
@@ -46,9 +47,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# KEEP_SMALLER_THAN = (2**10) ** 3
-KEEP_SMALLER_THAN = 0
-N_WORKERS = 300  # NOMERGE
+N_WORKERS = 100  # NOMERGE
+
+# NOMERGE
+seen_roles_debug: set[str] = set()
+previous_logged: set[str] = set()
 
 
 async def create_worker[P, R](
@@ -71,7 +74,12 @@ class HasStreamingBody(TypedDict):
 
 async def read_obj_lines(obj: HasStreamingBody) -> list[str]:
     async with obj["Body"] as body:
-        return (await body.read()).decode("utf-8").strip().split("\n")
+        return (
+            (await body.read())
+            .decode("utf-8", errors="replace")
+            .strip()
+            .split("\n")
+        )
 
 
 async def parse_logs_obj(
@@ -81,15 +89,16 @@ async def parse_logs_obj(
     ignore_roles: set[str],
 ) -> set[str]:
     resp = await s3c.get_object(Bucket=bucket, Key=key)
-    lines = await read_obj_lines(resp)
-    lines_split = (x.split(" ") for x in lines)
     o: set[str] = set()
-    for x in lines_split:
+    for line in await read_obj_lines(resp):
+        if len((x := line.split(" ", 9))) <= 8:
+            continue
+        if (requester := x[5]) == "-" or (obj_key := x[8]) == "-":
+            continue
         # ignore the cleaner script iam role and other roles
-        ignore = any(x[5] in role for role in ignore_roles)
-        # logger.debug(f"{ignore_roles=} logs_role={x[5]} ignored={ignore}") # NOMERGE
-        if not ignore:
-            o.add(x[8])
+        if any(role in requester for role in ignore_roles):
+            continue
+        o.add(obj_key)
     return o
 
 
@@ -98,28 +107,18 @@ async def del_if_not_whitelisted(
     save: set[str],
 ) -> None:
     if obj.key in save:
-        # logger.debug(f"saving {obj.key} from deletion because whitelist")
-        return
-    if (size := await obj.size) < KEEP_SMALLER_THAN:
-        # logger.debug(
-        #     f"saving {obj.key} from deletion because {
-        #         size=} < {KEEP_SMALLER_THAN}"
-        # )
         return
     # Takes a while to propagate the access logs, so spare everything written
     # in the last day
-    if (
-        datetime.now(timezone.utc) - (last_modified := await obj.last_modified)
-    ).days < 1:
-        # logger.debug(
-        #     f"saving {obj.key} from deletion because {
-        #         last_modified=} within the last day"
-        # )
+    if (datetime.now(timezone.utc) - (await obj.last_modified)).days < 1:
         return
 
-    logger.debug(f"deleting {obj.key}")
-    _ = await obj.delete()
+    # _ = await obj.delete() # NOMERGE
 
+
+class ParsedNarinfo(NamedTuple):
+    nar_url: str | None
+    references: list[str]
 
 # i would instead pass the getter fn by partially applying the bucket name to
 # get_object, but the typing is atrocious
@@ -127,12 +126,20 @@ async def get_and_parse_narinfo(
     narinfo_name: str,
     s3c: types_aiobotocore_s3.Client,
     bucket: str,
-) -> str | None:
+) -> ParsedNarinfo:
     try:
         narinfo = await s3c.get_object(Bucket=bucket, Key=narinfo_name)
     except s3c.exceptions.NoSuchKey:
-        return None
+        return ParsedNarinfo(None, [])
     lines = await read_obj_lines(narinfo)
+    nar_url: str | None = None
+    references: list[str] = []
+    for line in lines:
+        if line.startswith("URL: "):
+            nar_url = line.removeprefix("URL: ").strip().lstrip("/")
+        elif line.startswith("References: "):
+            raw_refs = line.removeprefix("References: ").strip().split()
+            refs = [f"{ref.split('-', 1)[0]}.narinfo" for ref in raw_refs]
     return lines[1].split("URL: ")[1]
 
 
@@ -159,8 +166,6 @@ async def main(
     logger.debug(f"roles = {ignore_roles}")
 
     session = aioboto3.Session()
-    logger.debug("hi debug")
-    logger.info("hi info")
 
     s3_config = Config(
         max_pool_connections=N_WORKERS,
@@ -172,12 +177,13 @@ async def main(
         session.resource("s3", config=s3_config) as s3r,
         session.client("s3", config=s3_config) as s3c,
     ):
-        bucket = await s3r.Bucket(cache_logs_name)
 
         # 1a. get logs phase including binaries to whitelist, and narinfo to
         # whitelist and follow
         logs_out: set[str] = set()
         parse_q: asyncio.Queue[str] = asyncio.Queue(maxsize=N_WORKERS)
+
+        logger.debug(f"running")  # NOMERGE
 
         async def enqueue_parse() -> None:
             paginator = s3c.get_paginator("list_objects_v2")
@@ -214,6 +220,8 @@ async def main(
         #     logger.debug(log)
         logger.debug(f"{len(logs_out)=}")
 
+        logger.debug(f"full {seen_roles_debug=}")  # NOMERGE
+
         # 1b. follow narinfo files and add to whitelist
         nar_out: set[str] = set()
         nar_q: asyncio.Queue[str] = asyncio.Queue(maxsize=N_WORKERS)
@@ -240,14 +248,8 @@ async def main(
                 for _ in range(N_WORKERS)
             ),
         )
-        # logger.debug("nar_out=")
-        # for nar in nar_out:
-        # logger.debug(nar)
 
         save = nar_out | logs_out
-        # logger.debug("save=")
-        # for s in save:
-        #     logger.debug(s)
         logger.debug(f"{len(save)=}")
         save.add("nix-cache-info")
 
